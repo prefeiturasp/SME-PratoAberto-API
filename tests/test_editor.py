@@ -52,3 +52,43 @@ class TestEditor:
         res = client.post(url, data=json.dumps(data), headers=headers)
 
         assert res.status_code == 500
+
+    def test_post_escola_com_tag(self, client):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        }
+        data = {
+            "nome": "<script>alert(1)</script>",
+            "endereco": "R. FELICIANO DE MENDONCA, 502",
+            "bairro": "GUAIANASES",
+        }
+
+        res = client.post(
+            '/editor/escola/86', data=json.dumps(data), headers=headers)
+
+        assert res.status_code == 400
+
+    def test_post_unidade_especial_com_tag(self, client):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        }
+        data = {"nome": "<img src=x onerror=alert(1)>"}
+
+        res = client.post(
+            '/editor/unidade_especial/', data=json.dumps(data), headers=headers)
+
+        assert res.status_code == 400
+
+    def test_post_escola_com_caractere_invalido(self, client):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        }
+        data = {"nome": 'ESCOLA "COM ASPAS"', "endereco": "RUA A", "bairro": "CENTRO"}
+
+        res = client.post(
+            '/editor/escola/86', data=json.dumps(data), headers=headers)
+
+        assert res.status_code == 400
