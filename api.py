@@ -21,6 +21,8 @@ from utils import (sort_cardapio_por_refeicao,
                    remove_refeicao_duplicada_sme_conv,
                    datetime_range, limpar_cardapios,
                    ORDEM_REFEICAO)
+from safe_text import (ValidationError, is_valid_name,
+                       parse_json_if_possible, validate_no_markup)
 
 load_dotenv()
 
@@ -44,6 +46,74 @@ API_MONGO_URI = 'mongodb://{}'.format(os.environ.get('API_MONGO_URI'))
 
 client = MongoClient(API_MONGO_URI)
 db = client['pratoaberto']
+
+
+@app.before_request
+def reject_markup_in_write_requests():
+    """Bloqueia tags HTML/XML em qualquer escrita recebida pela API.
+
+    A API e a fonte da verdade: mesmo que um cliente nao passe pelo Editor,
+    payloads com tags nao devem ser persistidos.
+    """
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+
+    payloads = []
+    if request.form:
+        payloads.extend(
+            parse_json_if_possible(value)
+            for value in request.form.values()
+        )
+    if request.is_json:
+        payloads.append(request.get_json(silent=True))
+    elif request.data and not request.files:
+        payloads.append(parse_json_if_possible(request.get_data(as_text=True)))
+
+    for payload in payloads:
+        try:
+            validate_no_markup(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+    return None
+
+
+def validate_school_payload(payload):
+    """Valida os campos de texto da escola com allowlist de caracteres."""
+    if not isinstance(payload, dict):
+        raise ValidationError('Payload deve ser um objeto JSON')
+    for field in ('nome', 'endereco', 'bairro'):
+        value = payload.get(field)
+        if value and not is_valid_name(value):
+            raise ValidationError(
+                "Campo '{}' contém caracteres não permitidos".format(field)
+            )
+    for item in payload.get('historico') or []:
+        if not isinstance(item, dict):
+            continue
+        for field in ('nome', 'endereco', 'bairro'):
+            value = item.get(field)
+            if value and not is_valid_name(value):
+                raise ValidationError(
+                    "Campo 'historico.{}' contém caracteres não permitidos".format(
+                        field
+                    )
+                )
+
+
+def validate_special_unit_payload(payload):
+    """Valida o nome da unidade especial com allowlist de caracteres."""
+    if not isinstance(payload, dict):
+        raise ValidationError('Payload deve ser um objeto JSON')
+    value = payload.get('nome')
+    if value and not is_valid_name(value):
+        raise ValidationError(
+            "Campo 'nome' contém caracteres não permitidos"
+        )
+
 
 with open('de_para.json', 'r') as f:
     conf = json.load(f)
@@ -973,6 +1043,14 @@ class EditarEscola(Resource):
                 status=500,
                 mimetype='application/json'
             )
+        try:
+            validate_school_payload(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
         db.escolas_editais.delete_many({'escola': int(id_escola)})
         if 'edital_1' in payload:
             edital_1 = payload.pop('edital_1')
@@ -1039,6 +1117,14 @@ class EditarUnidadeEspecial(Resource):
             return app.response_class(
                 response=json_util.dumps({'erro': 'Dados POST não é um JSON válido'}),
                 status=500,
+                mimetype='application/json'
+            )
+        try:
+            validate_special_unit_payload(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
                 mimetype='application/json'
             )
         db.unidades_especiais.update_one(
