@@ -1,20 +1,25 @@
 import json
+import os
+
+API_KEY = os.environ.setdefault('API_KEY', 'test-api-key')
+AUTH_HEADERS = {'key': API_KEY}
 
 
 class TestEditor:
 
     def test_get_cardapios_editor(self, client):
-        res = client.get('/editor/cardapios')
+        res = client.get('/editor/cardapios', headers=AUTH_HEADERS)
         assert res.status_code == 200
 
     def test_get_escolas_editor(self, client):
-        res = client.get('/editor/escolas')
+        res = client.get('/v2/editor/escolas', headers=AUTH_HEADERS)
         assert res.status_code == 200
 
     def test_post_escolas_editor(self, client):
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            'key': API_KEY,
         }
         data = {
                 "nome": "EMEI PAULO CAMILHIER FLORENCANO - (TERCEI.)",
@@ -44,19 +49,21 @@ class TestEditor:
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            'key': API_KEY,
         }
-        data = {"name": "EMEI PAULO CAMILHIER FLORENCANO - (TERCEI.)"}
+        data = '{"name": '
 
         url = '/editor/escola/86'
 
-        res = client.post(url, data=json.dumps(data), headers=headers)
+        res = client.post(url, data=data, headers=headers)
 
-        assert res.status_code == 500
+        assert res.status_code == 400
 
     def test_post_escola_com_tag(self, client):
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            'key': API_KEY,
         }
         data = {
             "nome": "<script>alert(1)</script>",
@@ -73,6 +80,7 @@ class TestEditor:
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            'key': API_KEY,
         }
         data = {"nome": "<img src=x onerror=alert(1)>"}
 
@@ -85,6 +93,7 @@ class TestEditor:
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            'key': API_KEY,
         }
         data = {"nome": 'ESCOLA "COM ASPAS"', "endereco": "RUA A", "bairro": "CENTRO"}
 
