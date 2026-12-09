@@ -4,6 +4,7 @@ import os
 import pytest
 
 os.environ.setdefault('API_MONGO_URI', 'localhost:27017')
+os.environ.setdefault('API_KEY', 'test-api-key')
 
 
 @pytest.fixture

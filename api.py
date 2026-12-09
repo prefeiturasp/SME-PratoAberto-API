@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hmac
 import json
 import os
 from datetime import datetime
@@ -46,6 +47,58 @@ API_MONGO_URI = 'mongodb://{}'.format(os.environ.get('API_MONGO_URI'))
 
 client = MongoClient(API_MONGO_URI)
 db = client['pratoaberto']
+
+# Rotas do editor que exigem a chave de servico. A leitura publica de notas e
+# usada pelo frontend e permanece aberta.
+PUBLIC_EDITOR_GET_PATHS = frozenset(['/editor/editar_notas'])
+PROTECTED_EDITOR_PREFIXES = ('/editor/', '/v2/editor/')
+PROTECTED_ADMIN_PATHS = frozenset([
+    '/ajuste-datas-cardapios',
+    '/migrar_historico_editais',
+    '/migrar_historico_gestao',
+])
+
+
+def _normalizar_path(path):
+    return path.rstrip('/') or '/'
+
+
+def editor_endpoint_requer_api_key(path, method):
+    """Indica se a rota e interna do editor e deve exigir API key."""
+    path = _normalizar_path(path)
+    if method == 'GET' and path in PUBLIC_EDITOR_GET_PATHS:
+        return False
+    if path.startswith(PROTECTED_EDITOR_PREFIXES):
+        return True
+    return path in PROTECTED_ADMIN_PATHS
+
+
+def api_key_valida():
+    if not API_KEY:
+        return False
+    provided = request.headers.get('key', '')
+    return hmac.compare_digest(
+        str(provided).encode('utf-8'),
+        str(API_KEY).encode('utf-8'),
+    )
+
+
+@app.before_request
+def require_api_key_for_editor():
+    """Protege as rotas de edicao com a chave compartilhada Editor -> API."""
+    if request.method == 'OPTIONS':
+        return None
+    if not editor_endpoint_requer_api_key(request.path, request.method):
+        return None
+    if api_key_valida():
+        return None
+    app.logger.warning(
+        'Acesso negado por API key: %s %s', request.method, request.path)
+    return app.response_class(
+        response=json_util.dumps({'erro': 'API key ausente ou invalida'}),
+        status=401,
+        mimetype='application/json'
+    )
 
 
 @app.before_request
