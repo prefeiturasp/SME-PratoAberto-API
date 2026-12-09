@@ -24,6 +24,7 @@ from utils import (sort_cardapio_por_refeicao,
                    ORDEM_REFEICAO)
 from safe_text import (ValidationError, is_valid_name,
                        parse_json_if_possible, validate_no_markup)
+from notes_sanitizer import sanitize_notes
 
 load_dotenv()
 
@@ -109,6 +110,9 @@ def reject_markup_in_write_requests():
     payloads com tags nao devem ser persistidos.
     """
     if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    # Notas sao rich text: passam por sanitizacao com allowlist no endpoint.
+    if request.method == 'POST' and _normalizar_path(request.path) == '/editor/editar_notas':
         return None
 
     payloads = []
@@ -1301,7 +1305,8 @@ class RemoveCardapios(Resource):
 class EditarNotas(Resource):
     def get(self):
         """retorna as notas sobre os cardápios para o frontend"""
-        notas = db.notas.find_one({'_id': 1})
+        notas = db.notas.find_one({'_id': 1}) or {'notas': ''}
+        notas['notas'] = sanitize_notes(notas.get('notas'))
         return app.response_class(
             response=json_util.dumps(notas),
             status=200,
@@ -1310,8 +1315,20 @@ class EditarNotas(Resource):
 
     def post(self):
         """atualiza as notas sobre os cardápios para o frontend"""
-        data = json.loads(request.get_data())
-        db.notas.update_one({"_id": 1}, {"$set": data})
+        try:
+            data = json.loads(request.get_data())
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get('notas'), str):
+            return app.response_class(
+                response=json_util.dumps({'erro': 'Campo notas invalido'}),
+                status=400,
+                mimetype='application/json'
+            )
+        db.notas.update_one(
+            {'_id': 1},
+            {'$set': {'notas': sanitize_notes(data['notas'])}}
+        )
         return app.response_class(
             response='editor atualizado com sucesso',
             status=200,
