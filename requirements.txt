@@ -3,7 +3,7 @@ Flask-Cors==3.0.10
 bleach==3.3.1
 gunicorn==19.7.1
 pymongo==3.4.0
-Werkzeug==0.16.1
+Werkzeug==3.1.9
 pytest-flask
 pytest-cov
 html5lib==1.0.1
