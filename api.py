@@ -172,6 +172,52 @@ def validate_special_unit_payload(payload):
         )
 
 
+SCHOOL_ALLOWED_FIELDS = frozenset([
+    'nome', 'tipo_unidade', 'tipo_atendimento', 'agrupamento',
+    'agrupamento_regiao', 'edital', 'endereco', 'bairro', 'lat', 'lon',
+    'telefone', 'idades', 'refeicoes', 'status', 'dre',
+    'data_inicio_vigencia', 'historico', 'edital_1', 'edital_2',
+])
+
+SCHOOL_HISTORY_ALLOWED_FIELDS = frozenset([
+    '_id', 'nome', 'tipo_unidade', 'tipo_atendimento', 'agrupamento',
+    'agrupamento_regiao', 'edital', 'endereco', 'bairro', 'lat', 'lon',
+    'telefone', 'idades', 'refeicoes', 'status', 'dre',
+    'data_inicio_vigencia',
+])
+
+EDITAL_ALLOWED_FIELDS = frozenset([
+    'edital', 'escola', 'data_inicio', 'data_fim', 'tipo_atendimento',
+])
+
+SPECIAL_UNIT_ALLOWED_FIELDS = frozenset([
+    'nome', 'data_criacao', 'data_inicio', 'data_fim', 'escolas', 'status',
+])
+
+VIGENCIA_ALLOWED_FIELDS = frozenset([
+    'escola_id', 'escola', 'data_criacao', 'data_inicio', 'data_fim',
+    'refeicoes', 'status',
+])
+
+CARDAPIO_ALLOWED_FIELDS = frozenset([
+    'tipo_unidade', 'tipo_atendimento', 'data_publicacao', 'data', 'idade',
+    'cardapio', 'cardapio_original', 'status', 'agrupamento', 'dia_semana',
+])
+
+
+def filter_payload_fields(payload, allowed_fields, label='payload'):
+    """Remove campos que nao fazem parte da allowlist do endpoint."""
+    if not isinstance(payload, dict):
+        raise ValidationError(
+            '{} deve ser um objeto JSON'.format(label)
+        )
+    return {
+        key: value
+        for key, value in payload.items()
+        if key in allowed_fields
+    }
+
+
 with open('de_para.json', 'r') as f:
     conf = json.load(f)
     refeicoes = conf['refeicoes']
@@ -968,11 +1014,36 @@ class CardapiosEditor(Resource):
         key = request.headers.get('key')
         if key != API_KEY:
             return ('', 401)
+        try:
+            items = json_util.loads(request.data.decode("utf-8"))
+        except Exception:
+            items = None
+        if not isinstance(items, list):
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Payload deve ser uma lista de cardapios'}),
+                status=400,
+                mimetype='application/json'
+            )
+
         bulk = db.cardapios.initialize_ordered_bulk_op()
-        for item in json_util.loads(request.data.decode("utf-8")):
-            if '_id' in item:
-                _id = item['_id']
-                bulk.find({'_id': _id}).update({'$set': item})
+        for raw_item in items:
+            try:
+                item_id = raw_item.get('_id') if isinstance(raw_item, dict) else None
+                item = filter_payload_fields(
+                    raw_item, CARDAPIO_ALLOWED_FIELDS, 'cardapio')
+            except ValidationError as exc:
+                return app.response_class(
+                    response=json_util.dumps({'erro': str(exc)}),
+                    status=400,
+                    mimetype='application/json'
+                )
+
+            if not item:
+                continue
+
+            if item_id is not None:
+                bulk.find({'_id': item_id}).update({'$set': item})
             else:
                 cardapio = db.cardapios.find_one({
                     'tipo_atendimento': item['tipo_atendimento'],
@@ -1100,7 +1171,25 @@ class EditarEscola(Resource):
                 status=500,
                 mimetype='application/json'
             )
+        edital_1 = None
+        edital_2 = None
         try:
+            payload = filter_payload_fields(payload, SCHOOL_ALLOWED_FIELDS)
+            if 'historico' in payload and not isinstance(payload['historico'], list):
+                raise ValidationError("Campo 'historico' deve ser uma lista")
+            if isinstance(payload.get('historico'), list):
+                payload['historico'] = [
+                    filter_payload_fields(
+                        item, SCHOOL_HISTORY_ALLOWED_FIELDS, 'historico')
+                    for item in payload['historico']
+                    if isinstance(item, dict)
+                ]
+            if 'edital_1' in payload:
+                edital_1 = filter_payload_fields(
+                    payload.pop('edital_1'), EDITAL_ALLOWED_FIELDS, 'edital_1')
+            if 'edital_2' in payload:
+                edital_2 = filter_payload_fields(
+                    payload.pop('edital_2'), EDITAL_ALLOWED_FIELDS, 'edital_2')
             validate_school_payload(payload)
         except ValidationError as exc:
             return app.response_class(
@@ -1108,17 +1197,25 @@ class EditarEscola(Resource):
                 status=400,
                 mimetype='application/json'
             )
+
+        if not payload and not edital_1 and not edital_2:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
+                status=400,
+                mimetype='application/json'
+            )
+
         db.escolas_editais.delete_many({'escola': int(id_escola)})
-        if 'edital_1' in payload:
-            edital_1 = payload.pop('edital_1')
+        if edital_1:
             db.escolas_editais.insert_one(edital_1)
-        if 'edital_2' in payload:
-            edital_2 = payload.pop('edital_2')
+        if edital_2:
             db.escolas_editais.insert_one(edital_2)
-        db.escolas.update_one(
-            {'_id': id_escola},
-            {'$set': payload},
-            upsert=True)
+        if payload:
+            db.escolas.update_one(
+                {'_id': id_escola},
+                {'$set': payload},
+                upsert=True)
         return ('', 200)
 
     def delete(self, id_escola):
@@ -1177,10 +1274,19 @@ class EditarUnidadeEspecial(Resource):
                 mimetype='application/json'
             )
         try:
+            payload = filter_payload_fields(
+                payload, SPECIAL_UNIT_ALLOWED_FIELDS)
             validate_special_unit_payload(payload)
         except ValidationError as exc:
             return app.response_class(
                 response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+        if not payload:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
                 status=400,
                 mimetype='application/json'
             )
@@ -1243,6 +1349,21 @@ class EditarVigenciaTipoAlimentacao(Resource):
             return app.response_class(
                 response=json_util.dumps({'erro': 'Dados POST não é um JSON válido'}),
                 status=500,
+                mimetype='application/json'
+            )
+        try:
+            payload = filter_payload_fields(payload, VIGENCIA_ALLOWED_FIELDS)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+        if not payload:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
+                status=400,
                 mimetype='application/json'
             )
         db.vigencias_tipo_alimentacao.update_one(
