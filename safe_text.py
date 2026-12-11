@@ -19,7 +19,7 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 HTML_TAG_RE = re.compile(r"<\s*/?\s*[a-zA-Z!?][^>]*>")
 
 # Pontuacao aceita em nomes de escolas, enderecos, bairros e unidades especiais.
-NAME_EXTRA_CHARS = frozenset(" .,'’/-()ºª&+–—")
+NAME_EXTRA_CHARS = frozenset(" .,'’/-()ºª&+_–—")
 
 
 class ValidationError(ValueError):

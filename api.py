@@ -2,6 +2,7 @@
 import hmac
 import json
 import os
+import re
 from datetime import datetime
 
 import math
@@ -103,6 +104,53 @@ def require_api_key_for_editor():
 
 
 @app.before_request
+def validate_query_params():
+    """Valida formato/tamanho dos filtros recebidos via query string."""
+    try:
+        for name, values in request.args.lists():
+            for value in values:
+                if len(value) > QUERY_TEXT_MAX_LENGTH:
+                    raise ValidationError(
+                        'Parametro {} muito longo'.format(name))
+                if any(ord(char) < 32 for char in value):
+                    raise ValidationError(
+                        'Parametro {} contem caractere invalido'.format(name))
+
+        for name in QUERY_DATE_PARAMS:
+            value = request.args.get(name)
+            if value and not _valid_query_date(value):
+                raise ValidationError(
+                    'Parametro {} deve estar no formato YYYYMMDD'.format(name))
+
+        for name in QUERY_INT_PARAMS:
+            value = request.args.get(name)
+            if value is None:
+                continue
+            if value == '':
+                raise ValidationError(
+                    'Parametro {} deve ser um inteiro'.format(name))
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                raise ValidationError(
+                    'Parametro {} deve ser um inteiro'.format(name))
+            if number < 0 or number > QUERY_INT_MAX_VALUE:
+                raise ValidationError(
+                    'Parametro {} fora do intervalo permitido'.format(name))
+
+        unidade = request.args.get('unidade')
+        if unidade and not ObjectId.is_valid(unidade):
+            raise ValidationError('Parametro unidade invalido')
+    except ValidationError as exc:
+        return app.response_class(
+            response=json_util.dumps({'erro': str(exc)}),
+            status=400,
+            mimetype='application/json'
+        )
+    return None
+
+
+@app.before_request
 def reject_markup_in_write_requests():
     """Bloqueia tags HTML/XML em qualquer escrita recebida pela API.
 
@@ -172,6 +220,77 @@ def validate_special_unit_payload(payload):
         )
 
 
+SCHOOL_ALLOWED_FIELDS = frozenset([
+    'nome', 'tipo_unidade', 'tipo_atendimento', 'agrupamento',
+    'agrupamento_regiao', 'edital', 'endereco', 'bairro', 'lat', 'lon',
+    'telefone', 'idades', 'refeicoes', 'status', 'dre',
+    'data_inicio_vigencia', 'historico', 'edital_1', 'edital_2',
+])
+
+SCHOOL_HISTORY_ALLOWED_FIELDS = frozenset([
+    '_id', 'nome', 'tipo_unidade', 'tipo_atendimento', 'agrupamento',
+    'agrupamento_regiao', 'edital', 'endereco', 'bairro', 'lat', 'lon',
+    'telefone', 'idades', 'refeicoes', 'status', 'dre',
+    'data_inicio_vigencia',
+])
+
+EDITAL_ALLOWED_FIELDS = frozenset([
+    'edital', 'escola', 'data_inicio', 'data_fim', 'tipo_atendimento',
+])
+
+SPECIAL_UNIT_ALLOWED_FIELDS = frozenset([
+    'nome', 'data_criacao', 'data_inicio', 'data_fim', 'escolas', 'status',
+])
+
+VIGENCIA_ALLOWED_FIELDS = frozenset([
+    'escola_id', 'escola', 'data_criacao', 'data_inicio', 'data_fim',
+    'refeicoes', 'status',
+])
+
+CARDAPIO_ALLOWED_FIELDS = frozenset([
+    'tipo_unidade', 'tipo_atendimento', 'data_publicacao', 'data', 'idade',
+    'cardapio', 'cardapio_original', 'status', 'agrupamento', 'dia_semana',
+])
+
+
+def filter_payload_fields(payload, allowed_fields, label='payload'):
+    """Remove campos que nao fazem parte da allowlist do endpoint."""
+    if not isinstance(payload, dict):
+        raise ValidationError(
+            '{} deve ser um objeto JSON'.format(label)
+        )
+    return {
+        key: value
+        for key, value in payload.items()
+        if key in allowed_fields
+    }
+
+
+QUERY_DATE_PARAMS = ('data_inicial', 'data_final', 'inicio', 'fim')
+QUERY_INT_PARAMS = ('limit', 'page')
+QUERY_TEXT_MAX_LENGTH = 200
+QUERY_INT_MAX_VALUE = 10000
+DATE_QUERY_RE = re.compile(r'^\d{8}$')
+
+
+def _valid_query_date(value):
+    if not DATE_QUERY_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, '%Y%m%d')
+        return True
+    except ValueError:
+        return False
+
+
+def regex_from_text(value):
+    """Monta um regex de busca sem permitir metacaracteres do usuario."""
+    return '.*'.join(
+        re.escape(part)
+        for part in str(value).split()
+    )
+
+
 with open('de_para.json', 'r') as f:
     conf = json.load(f)
     refeicoes = conf['refeicoes']
@@ -195,7 +314,7 @@ class ListaEscolas(Resource):
             limit = int(request.args.get('limit', 5))
             # busca por nome
             nome = request.args['nome']
-            query['nome'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+            query['nome'] = {'$regex': regex_from_text(nome), '$options': 'i'}
             cursor = db.escolas.find(query, fields).limit(limit)
         except KeyError:
             fields.update({k: True for k in ['endereco', 'bairro', 'lat', 'lon']})
@@ -968,11 +1087,36 @@ class CardapiosEditor(Resource):
         key = request.headers.get('key')
         if key != API_KEY:
             return ('', 401)
+        try:
+            items = json_util.loads(request.data.decode("utf-8"))
+        except Exception:
+            items = None
+        if not isinstance(items, list):
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Payload deve ser uma lista de cardapios'}),
+                status=400,
+                mimetype='application/json'
+            )
+
         bulk = db.cardapios.initialize_ordered_bulk_op()
-        for item in json_util.loads(request.data.decode("utf-8")):
-            if '_id' in item:
-                _id = item['_id']
-                bulk.find({'_id': _id}).update({'$set': item})
+        for raw_item in items:
+            try:
+                item_id = raw_item.get('_id') if isinstance(raw_item, dict) else None
+                item = filter_payload_fields(
+                    raw_item, CARDAPIO_ALLOWED_FIELDS, 'cardapio')
+            except ValidationError as exc:
+                return app.response_class(
+                    response=json_util.dumps({'erro': str(exc)}),
+                    status=400,
+                    mimetype='application/json'
+                )
+
+            if not item:
+                continue
+
+            if item_id is not None:
+                bulk.find({'_id': item_id}).update({'$set': item})
             else:
                 cardapio = db.cardapios.find_one({
                     'tipo_atendimento': item['tipo_atendimento'],
@@ -1046,7 +1190,7 @@ class EscolasEditor(Resource):
                         query['_id'] = eol
                     else:
                         nome = extract_chars(nome_ou_eol)
-                        query['nome'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+                        query['nome'] = {'$regex': regex_from_text(nome), '$options': 'i'}
                 agrupamento = request.args.get('agrupamento', None)
                 if agrupamento and agrupamento != 'TODOS':
                     query['agrupamento'] = agrupamento
@@ -1055,7 +1199,7 @@ class EscolasEditor(Resource):
                     query['tipo_atendimento'] = tipo_atendimento
                 tipo_unidade = request.args.get('tipo_unidade', None)
                 if tipo_unidade:
-                    query['tipo_unidade'] = {'$regex': tipo_unidade.replace(' ', '.*'), '$options': 'i'}
+                    query['tipo_unidade'] = {'$regex': regex_from_text(tipo_unidade), '$options': 'i'}
             page = int(request.args.get('page', 1))
             limit = int(request.args.get('limit', 100))
             total_documents = db.escolas.find(query).count()
@@ -1100,7 +1244,25 @@ class EditarEscola(Resource):
                 status=500,
                 mimetype='application/json'
             )
+        edital_1 = None
+        edital_2 = None
         try:
+            payload = filter_payload_fields(payload, SCHOOL_ALLOWED_FIELDS)
+            if 'historico' in payload and not isinstance(payload['historico'], list):
+                raise ValidationError("Campo 'historico' deve ser uma lista")
+            if isinstance(payload.get('historico'), list):
+                payload['historico'] = [
+                    filter_payload_fields(
+                        item, SCHOOL_HISTORY_ALLOWED_FIELDS, 'historico')
+                    for item in payload['historico']
+                    if isinstance(item, dict)
+                ]
+            if 'edital_1' in payload:
+                edital_1 = filter_payload_fields(
+                    payload.pop('edital_1'), EDITAL_ALLOWED_FIELDS, 'edital_1')
+            if 'edital_2' in payload:
+                edital_2 = filter_payload_fields(
+                    payload.pop('edital_2'), EDITAL_ALLOWED_FIELDS, 'edital_2')
             validate_school_payload(payload)
         except ValidationError as exc:
             return app.response_class(
@@ -1108,17 +1270,25 @@ class EditarEscola(Resource):
                 status=400,
                 mimetype='application/json'
             )
+
+        if not payload and not edital_1 and not edital_2:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
+                status=400,
+                mimetype='application/json'
+            )
+
         db.escolas_editais.delete_many({'escola': int(id_escola)})
-        if 'edital_1' in payload:
-            edital_1 = payload.pop('edital_1')
+        if edital_1:
             db.escolas_editais.insert_one(edital_1)
-        if 'edital_2' in payload:
-            edital_2 = payload.pop('edital_2')
+        if edital_2:
             db.escolas_editais.insert_one(edital_2)
-        db.escolas.update_one(
-            {'_id': id_escola},
-            {'$set': payload},
-            upsert=True)
+        if payload:
+            db.escolas.update_one(
+                {'_id': id_escola},
+                {'$set': payload},
+                upsert=True)
         return ('', 200)
 
     def delete(self, id_escola):
@@ -1177,10 +1347,19 @@ class EditarUnidadeEspecial(Resource):
                 mimetype='application/json'
             )
         try:
+            payload = filter_payload_fields(
+                payload, SPECIAL_UNIT_ALLOWED_FIELDS)
             validate_special_unit_payload(payload)
         except ValidationError as exc:
             return app.response_class(
                 response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+        if not payload:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
                 status=400,
                 mimetype='application/json'
             )
@@ -1243,6 +1422,21 @@ class EditarVigenciaTipoAlimentacao(Resource):
             return app.response_class(
                 response=json_util.dumps({'erro': 'Dados POST não é um JSON válido'}),
                 status=500,
+                mimetype='application/json'
+            )
+        try:
+            payload = filter_payload_fields(payload, VIGENCIA_ALLOWED_FIELDS)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+        if not payload:
+            return app.response_class(
+                response=json_util.dumps(
+                    {'erro': 'Nenhum campo valido para atualizar'}),
+                status=400,
                 mimetype='application/json'
             )
         db.vigencias_tipo_alimentacao.update_one(
@@ -1492,7 +1686,7 @@ class ListaVigenciasTipoAlimentacao(Resource):
                     query['escola_id'] = str(eol)
                 else:
                     nome = extract_chars(nome_ou_eol)
-                    query['escola'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+                    query['escola'] = {'$regex': regex_from_text(nome), '$options': 'i'}
         cursor = db.vigencias_tipo_alimentacao.find(query, fields)
         return app.response_class(
             response=json_util.dumps(cursor),
