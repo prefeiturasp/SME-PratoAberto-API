@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hmac
 import json
 import os
 from datetime import datetime
@@ -21,6 +22,9 @@ from utils import (sort_cardapio_por_refeicao,
                    remove_refeicao_duplicada_sme_conv,
                    datetime_range, limpar_cardapios,
                    ORDEM_REFEICAO)
+from safe_text import (ValidationError, is_valid_name,
+                       parse_json_if_possible, validate_no_markup)
+from notes_sanitizer import sanitize_notes
 
 load_dotenv()
 
@@ -44,6 +48,129 @@ API_MONGO_URI = 'mongodb://{}'.format(os.environ.get('API_MONGO_URI'))
 
 client = MongoClient(API_MONGO_URI)
 db = client['pratoaberto']
+
+# Rotas do editor que exigem a chave de servico. A leitura publica de notas e
+# usada pelo frontend e permanece aberta.
+PUBLIC_EDITOR_GET_PATHS = frozenset(['/editor/editar_notas'])
+PROTECTED_EDITOR_PREFIXES = ('/editor/', '/v2/editor/')
+PROTECTED_ADMIN_PATHS = frozenset([
+    '/ajuste-datas-cardapios',
+    '/migrar_historico_editais',
+    '/migrar_historico_gestao',
+])
+
+
+def _normalizar_path(path):
+    return path.rstrip('/') or '/'
+
+
+def editor_endpoint_requer_api_key(path, method):
+    """Indica se a rota e interna do editor e deve exigir API key."""
+    path = _normalizar_path(path)
+    if method == 'GET' and path in PUBLIC_EDITOR_GET_PATHS:
+        return False
+    if path.startswith(PROTECTED_EDITOR_PREFIXES):
+        return True
+    return path in PROTECTED_ADMIN_PATHS
+
+
+def api_key_valida():
+    if not API_KEY:
+        return False
+    provided = request.headers.get('key', '')
+    return hmac.compare_digest(
+        str(provided).encode('utf-8'),
+        str(API_KEY).encode('utf-8'),
+    )
+
+
+@app.before_request
+def require_api_key_for_editor():
+    """Protege as rotas de edicao com a chave compartilhada Editor -> API."""
+    if request.method == 'OPTIONS':
+        return None
+    if not editor_endpoint_requer_api_key(request.path, request.method):
+        return None
+    if api_key_valida():
+        return None
+    app.logger.warning(
+        'Acesso negado por API key: %s %s', request.method, request.path)
+    return app.response_class(
+        response=json_util.dumps({'erro': 'API key ausente ou invalida'}),
+        status=401,
+        mimetype='application/json'
+    )
+
+
+@app.before_request
+def reject_markup_in_write_requests():
+    """Bloqueia tags HTML/XML em qualquer escrita recebida pela API.
+
+    A API e a fonte da verdade: mesmo que um cliente nao passe pelo Editor,
+    payloads com tags nao devem ser persistidos.
+    """
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    # Notas sao rich text: passam por sanitizacao com allowlist no endpoint.
+    if request.method == 'POST' and _normalizar_path(request.path) == '/editor/editar_notas':
+        return None
+
+    payloads = []
+    if request.form:
+        payloads.extend(
+            parse_json_if_possible(value)
+            for value in request.form.values()
+        )
+    if request.is_json:
+        payloads.append(request.get_json(silent=True))
+    elif request.data and not request.files:
+        payloads.append(parse_json_if_possible(request.get_data(as_text=True)))
+
+    for payload in payloads:
+        try:
+            validate_no_markup(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
+    return None
+
+
+def validate_school_payload(payload):
+    """Valida os campos de texto da escola com allowlist de caracteres."""
+    if not isinstance(payload, dict):
+        raise ValidationError('Payload deve ser um objeto JSON')
+    for field in ('nome', 'endereco', 'bairro'):
+        value = payload.get(field)
+        if value and not is_valid_name(value):
+            raise ValidationError(
+                "Campo '{}' contém caracteres não permitidos".format(field)
+            )
+    for item in payload.get('historico') or []:
+        if not isinstance(item, dict):
+            continue
+        for field in ('nome', 'endereco', 'bairro'):
+            value = item.get(field)
+            if value and not is_valid_name(value):
+                raise ValidationError(
+                    "Campo 'historico.{}' contém caracteres não permitidos".format(
+                        field
+                    )
+                )
+
+
+def validate_special_unit_payload(payload):
+    """Valida o nome da unidade especial com allowlist de caracteres."""
+    if not isinstance(payload, dict):
+        raise ValidationError('Payload deve ser um objeto JSON')
+    value = payload.get('nome')
+    if value and not is_valid_name(value):
+        raise ValidationError(
+            "Campo 'nome' contém caracteres não permitidos"
+        )
+
 
 with open('de_para.json', 'r') as f:
     conf = json.load(f)
@@ -973,6 +1100,14 @@ class EditarEscola(Resource):
                 status=500,
                 mimetype='application/json'
             )
+        try:
+            validate_school_payload(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
+                mimetype='application/json'
+            )
         db.escolas_editais.delete_many({'escola': int(id_escola)})
         if 'edital_1' in payload:
             edital_1 = payload.pop('edital_1')
@@ -1039,6 +1174,14 @@ class EditarUnidadeEspecial(Resource):
             return app.response_class(
                 response=json_util.dumps({'erro': 'Dados POST não é um JSON válido'}),
                 status=500,
+                mimetype='application/json'
+            )
+        try:
+            validate_special_unit_payload(payload)
+        except ValidationError as exc:
+            return app.response_class(
+                response=json_util.dumps({'erro': str(exc)}),
+                status=400,
                 mimetype='application/json'
             )
         db.unidades_especiais.update_one(
@@ -1162,7 +1305,8 @@ class RemoveCardapios(Resource):
 class EditarNotas(Resource):
     def get(self):
         """retorna as notas sobre os cardápios para o frontend"""
-        notas = db.notas.find_one({'_id': 1})
+        notas = db.notas.find_one({'_id': 1}) or {'notas': ''}
+        notas['notas'] = sanitize_notes(notas.get('notas'))
         return app.response_class(
             response=json_util.dumps(notas),
             status=200,
@@ -1171,8 +1315,20 @@ class EditarNotas(Resource):
 
     def post(self):
         """atualiza as notas sobre os cardápios para o frontend"""
-        data = json.loads(request.get_data())
-        db.notas.update_one({"_id": 1}, {"$set": data})
+        try:
+            data = json.loads(request.get_data())
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get('notas'), str):
+            return app.response_class(
+                response=json_util.dumps({'erro': 'Campo notas invalido'}),
+                status=400,
+                mimetype='application/json'
+            )
+        db.notas.update_one(
+            {'_id': 1},
+            {'$set': {'notas': sanitize_notes(data['notas'])}}
+        )
         return app.response_class(
             response='editor atualizado com sucesso',
             status=200,

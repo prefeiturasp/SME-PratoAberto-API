@@ -210,7 +210,9 @@ Retorno:
 
 Permite a listagem e a alteração dos dados de cardápio.
 
-Para acesso, é necessário enviar uma chave através do cabeçalho HTTP `key`. A chave deve ser a mesma que a variável de ambiente `API_KEY`
+Para acesso, é necessário enviar uma chave através do cabeçalho HTTP `key`. A chave deve ser a mesma que a variável de ambiente `API_KEY`.
+
+A chave é obrigatória para todas as rotas internas do editor. Se `API_KEY` não estiver configurada, essas rotas retornam `401`. A única exceção é o `GET /editor/editar_notas`, que permanece público para o frontend.
 
 Argumentos de query string:
 
