@@ -2,6 +2,7 @@
 import hmac
 import json
 import os
+import re
 from datetime import datetime
 
 import math
@@ -100,6 +101,53 @@ def require_api_key_for_editor():
         status=401,
         mimetype='application/json'
     )
+
+
+@app.before_request
+def validate_query_params():
+    """Valida formato/tamanho dos filtros recebidos via query string."""
+    try:
+        for name, values in request.args.lists():
+            for value in values:
+                if len(value) > QUERY_TEXT_MAX_LENGTH:
+                    raise ValidationError(
+                        'Parametro {} muito longo'.format(name))
+                if any(ord(char) < 32 for char in value):
+                    raise ValidationError(
+                        'Parametro {} contem caractere invalido'.format(name))
+
+        for name in QUERY_DATE_PARAMS:
+            value = request.args.get(name)
+            if value and not _valid_query_date(value):
+                raise ValidationError(
+                    'Parametro {} deve estar no formato YYYYMMDD'.format(name))
+
+        for name in QUERY_INT_PARAMS:
+            value = request.args.get(name)
+            if value is None:
+                continue
+            if value == '':
+                raise ValidationError(
+                    'Parametro {} deve ser um inteiro'.format(name))
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                raise ValidationError(
+                    'Parametro {} deve ser um inteiro'.format(name))
+            if number < 0 or number > QUERY_INT_MAX_VALUE:
+                raise ValidationError(
+                    'Parametro {} fora do intervalo permitido'.format(name))
+
+        unidade = request.args.get('unidade')
+        if unidade and not ObjectId.is_valid(unidade):
+            raise ValidationError('Parametro unidade invalido')
+    except ValidationError as exc:
+        return app.response_class(
+            response=json_util.dumps({'erro': str(exc)}),
+            status=400,
+            mimetype='application/json'
+        )
+    return None
 
 
 @app.before_request
@@ -218,6 +266,31 @@ def filter_payload_fields(payload, allowed_fields, label='payload'):
     }
 
 
+QUERY_DATE_PARAMS = ('data_inicial', 'data_final', 'inicio', 'fim')
+QUERY_INT_PARAMS = ('limit', 'page')
+QUERY_TEXT_MAX_LENGTH = 200
+QUERY_INT_MAX_VALUE = 10000
+DATE_QUERY_RE = re.compile(r'^\d{8}$')
+
+
+def _valid_query_date(value):
+    if not DATE_QUERY_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, '%Y%m%d')
+        return True
+    except ValueError:
+        return False
+
+
+def regex_from_text(value):
+    """Monta um regex de busca sem permitir metacaracteres do usuario."""
+    return '.*'.join(
+        re.escape(part)
+        for part in str(value).split()
+    )
+
+
 with open('de_para.json', 'r') as f:
     conf = json.load(f)
     refeicoes = conf['refeicoes']
@@ -241,7 +314,7 @@ class ListaEscolas(Resource):
             limit = int(request.args.get('limit', 5))
             # busca por nome
             nome = request.args['nome']
-            query['nome'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+            query['nome'] = {'$regex': regex_from_text(nome), '$options': 'i'}
             cursor = db.escolas.find(query, fields).limit(limit)
         except KeyError:
             fields.update({k: True for k in ['endereco', 'bairro', 'lat', 'lon']})
@@ -1117,7 +1190,7 @@ class EscolasEditor(Resource):
                         query['_id'] = eol
                     else:
                         nome = extract_chars(nome_ou_eol)
-                        query['nome'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+                        query['nome'] = {'$regex': regex_from_text(nome), '$options': 'i'}
                 agrupamento = request.args.get('agrupamento', None)
                 if agrupamento and agrupamento != 'TODOS':
                     query['agrupamento'] = agrupamento
@@ -1126,7 +1199,7 @@ class EscolasEditor(Resource):
                     query['tipo_atendimento'] = tipo_atendimento
                 tipo_unidade = request.args.get('tipo_unidade', None)
                 if tipo_unidade:
-                    query['tipo_unidade'] = {'$regex': tipo_unidade.replace(' ', '.*'), '$options': 'i'}
+                    query['tipo_unidade'] = {'$regex': regex_from_text(tipo_unidade), '$options': 'i'}
             page = int(request.args.get('page', 1))
             limit = int(request.args.get('limit', 100))
             total_documents = db.escolas.find(query).count()
@@ -1613,7 +1686,7 @@ class ListaVigenciasTipoAlimentacao(Resource):
                     query['escola_id'] = str(eol)
                 else:
                     nome = extract_chars(nome_ou_eol)
-                    query['escola'] = {'$regex': nome.replace(' ', '.*'), '$options': 'i'}
+                    query['escola'] = {'$regex': regex_from_text(nome), '$options': 'i'}
         cursor = db.vigencias_tipo_alimentacao.find(query, fields)
         return app.response_class(
             response=json_util.dumps(cursor),
