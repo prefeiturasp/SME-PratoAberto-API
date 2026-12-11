@@ -18,6 +18,7 @@ class TestSafeText(unittest.TestCase):
             "S/N",
             "EMEI PAULO CAMILHIER FLORENCANO - (TERCEI.)",
             "CEMEI VILA SÔNIA & CIA",
+            "UE_TESTE_2026",
         ]
         for nome in nomes:
             self.assertTrue(is_valid_name(nome), nome)
